@@ -7,6 +7,9 @@
 (define-constant ERR_PAYMENT_NOT_DUE (err u105))
 (define-constant ERR_INVALID_FREQUENCY (err u106))
 (define-constant ERR_EMPLOYEE_INACTIVE (err u107))
+(define-constant ERR_MILESTONE_NOT_FOUND (err u108))
+(define-constant ERR_MILESTONE_ALREADY_CLAIMED (err u109))
+(define-constant ERR_MILESTONE_NOT_ACHIEVED (err u110))
 
 (define-map employees
   { employee: principal }
@@ -22,6 +25,18 @@
 (define-map company-funds
   { id: uint }
   { balance: uint }
+)
+
+(define-map milestones
+  { employee: principal, milestone-id: uint }
+  {
+    description: (string-ascii 100),
+    bonus-amount: uint,
+    target-date: uint,
+    achieved: bool,
+    claimed: bool,
+    achievement-date: uint
+  }
 )
 
 (define-data-var total-employees uint u0)
@@ -276,6 +291,94 @@
       payment-due: (is-payment-due employee),
       next-payment: (+ (get last-payment employee-data) (get frequency employee-data)),
       total-earned: (get total-paid employee-data)
+    })
+    none
+  )
+)
+
+(define-public (create-milestone (employee principal) (milestone-id uint) (description (string-ascii 100)) (bonus-amount uint) (target-date uint))
+  (begin
+    (asserts! (is-contract-owner) ERR_UNAUTHORIZED)
+    (asserts! (> bonus-amount u0) ERR_INVALID_AMOUNT)
+    (asserts! (> target-date stacks-block-height) ERR_INVALID_AMOUNT)
+    (asserts! (is-some (map-get? employees { employee: employee })) ERR_EMPLOYEE_NOT_FOUND)
+    (asserts! (is-none (map-get? milestones { employee: employee, milestone-id: milestone-id })) ERR_MILESTONE_NOT_FOUND)
+    (map-set milestones
+      { employee: employee, milestone-id: milestone-id }
+      {
+        description: description,
+        bonus-amount: bonus-amount,
+        target-date: target-date,
+        achieved: false,
+        claimed: false,
+        achievement-date: u0
+      }
+    )
+    (ok true)
+  )
+)
+
+(define-public (mark-milestone-achieved (employee principal) (milestone-id uint))
+  (begin
+    (asserts! (is-contract-owner) ERR_UNAUTHORIZED)
+    (match (map-get? milestones { employee: employee, milestone-id: milestone-id })
+      milestone-data
+      (begin
+        (asserts! (not (get achieved milestone-data)) ERR_MILESTONE_ALREADY_CLAIMED)
+        (map-set milestones
+          { employee: employee, milestone-id: milestone-id }
+          (merge milestone-data {
+            achieved: true,
+            achievement-date: stacks-block-height
+          })
+        )
+        (ok true)
+      )
+      ERR_MILESTONE_NOT_FOUND
+    )
+  )
+)
+
+(define-public (claim-milestone-bonus (milestone-id uint))
+  (match (map-get? milestones { employee: tx-sender, milestone-id: milestone-id })
+    milestone-data
+    (begin
+      (asserts! (get achieved milestone-data) ERR_MILESTONE_NOT_ACHIEVED)
+      (asserts! (not (get claimed milestone-data)) ERR_MILESTONE_ALREADY_CLAIMED)
+      (let
+        (
+          (bonus-amount (get bonus-amount milestone-data))
+          (current-balance (get-company-balance))
+        )
+        (asserts! (>= current-balance bonus-amount) ERR_INSUFFICIENT_FUNDS)
+        (try! (as-contract (stx-transfer? bonus-amount tx-sender tx-sender)))
+        (map-set milestones
+          { employee: tx-sender, milestone-id: milestone-id }
+          (merge milestone-data { claimed: true })
+        )
+        (update-company-balance (- current-balance bonus-amount))
+        (ok bonus-amount)
+      )
+    )
+    ERR_MILESTONE_NOT_FOUND
+  )
+)
+
+(define-read-only (get-milestone-info (employee principal) (milestone-id uint))
+  (map-get? milestones { employee: employee, milestone-id: milestone-id })
+)
+
+(define-read-only (get-employee-milestone-status (employee principal) (milestone-id uint))
+  (match (map-get? milestones { employee: employee, milestone-id: milestone-id })
+    milestone-data
+    (some {
+      description: (get description milestone-data),
+      bonus-amount: (get bonus-amount milestone-data),
+      target-date: (get target-date milestone-data),
+      achieved: (get achieved milestone-data),
+      claimed: (get claimed milestone-data),
+      achievement-date: (get achievement-date milestone-data),
+      is-overdue: (> stacks-block-height (get target-date milestone-data))
     })
     none
   )
