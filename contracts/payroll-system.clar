@@ -10,6 +10,11 @@
 (define-constant ERR_MILESTONE_NOT_FOUND (err u108))
 (define-constant ERR_MILESTONE_ALREADY_CLAIMED (err u109))
 (define-constant ERR_MILESTONE_NOT_ACHIEVED (err u110))
+(define-constant ERR_LEAVE_REQUEST_NOT_FOUND (err u111))
+(define-constant ERR_LEAVE_ALREADY_PROCESSED (err u112))
+(define-constant ERR_INSUFFICIENT_LEAVE_BALANCE (err u113))
+(define-constant ERR_INVALID_LEAVE_TYPE (err u114))
+(define-constant ERR_INVALID_DATE_RANGE (err u115))
 
 (define-map employees
   { employee: principal }
@@ -36,6 +41,30 @@
     achieved: bool,
     claimed: bool,
     achievement-date: uint
+  }
+)
+
+(define-map leave-balances
+  { employee: principal, leave-type: uint }
+  {
+    total-days: uint,
+    used-days: uint,
+    available-days: uint
+  }
+)
+
+(define-map leave-requests
+  { employee: principal, request-id: uint }
+  {
+    leave-type: uint,
+    start-date: uint,
+    end-date: uint,
+    days-requested: uint,
+    reason: (string-ascii 200),
+    status: uint,
+    requested-at: uint,
+    processed-at: uint,
+    is-paid: bool
   }
 )
 
@@ -379,6 +408,158 @@
       claimed: (get claimed milestone-data),
       achievement-date: (get achievement-date milestone-data),
       is-overdue: (> stacks-block-height (get target-date milestone-data))
+    })
+    none
+  )
+)
+
+(define-public (set-leave-balance (employee principal) (leave-type uint) (total-days uint))
+  (begin
+    (asserts! (is-contract-owner) ERR_UNAUTHORIZED)
+    (asserts! (<= leave-type u3) ERR_INVALID_LEAVE_TYPE)
+    (asserts! (is-some (map-get? employees { employee: employee })) ERR_EMPLOYEE_NOT_FOUND)
+    (map-set leave-balances
+      { employee: employee, leave-type: leave-type }
+      {
+        total-days: total-days,
+        used-days: u0,
+        available-days: total-days
+      }
+    )
+    (ok true)
+  )
+)
+
+(define-public (request-leave (request-id uint) (leave-type uint) (start-date uint) (end-date uint) (days-requested uint) (reason (string-ascii 200)) (is-paid bool))
+  (begin
+    (asserts! (<= leave-type u3) ERR_INVALID_LEAVE_TYPE)
+    (asserts! (< start-date end-date) ERR_INVALID_DATE_RANGE)
+    (asserts! (> days-requested u0) ERR_INVALID_AMOUNT)
+    (asserts! (is-some (map-get? employees { employee: tx-sender })) ERR_EMPLOYEE_NOT_FOUND)
+    (asserts! (is-none (map-get? leave-requests { employee: tx-sender, request-id: request-id })) ERR_LEAVE_REQUEST_NOT_FOUND)
+    (let
+      (
+        (current-balance (default-to { total-days: u0, used-days: u0, available-days: u0 }
+          (map-get? leave-balances { employee: tx-sender, leave-type: leave-type })))
+        (available-days (get available-days current-balance))
+      )
+      (asserts! (>= available-days days-requested) ERR_INSUFFICIENT_LEAVE_BALANCE)
+      (map-set leave-requests
+        { employee: tx-sender, request-id: request-id }
+        {
+          leave-type: leave-type,
+          start-date: start-date,
+          end-date: end-date,
+          days-requested: days-requested,
+          reason: reason,
+          status: u0,
+          requested-at: stacks-block-height,
+          processed-at: u0,
+          is-paid: is-paid
+        }
+      )
+      (ok true)
+    )
+  )
+)
+
+(define-public (approve-leave-request (employee principal) (request-id uint) (approved bool))
+  (begin
+    (asserts! (is-contract-owner) ERR_UNAUTHORIZED)
+    (match (map-get? leave-requests { employee: employee, request-id: request-id })
+      request-data
+      (begin
+        (asserts! (is-eq (get status request-data) u0) ERR_LEAVE_ALREADY_PROCESSED)
+        (let
+          (
+            (leave-type (get leave-type request-data))
+            (days-requested (get days-requested request-data))
+            (new-status (if approved u1 u2))
+            (current-balance (default-to { total-days: u0, used-days: u0, available-days: u0 }
+              (map-get? leave-balances { employee: employee, leave-type: leave-type })))
+          )
+          (map-set leave-requests
+            { employee: employee, request-id: request-id }
+            (merge request-data {
+              status: new-status,
+              processed-at: stacks-block-height
+            })
+          )
+          (if approved
+            (map-set leave-balances
+              { employee: employee, leave-type: leave-type }
+              (merge current-balance {
+                used-days: (+ (get used-days current-balance) days-requested),
+                available-days: (- (get available-days current-balance) days-requested)
+              })
+            )
+            true
+          )
+          (ok approved)
+        )
+      )
+      ERR_LEAVE_REQUEST_NOT_FOUND
+    )
+  )
+)
+
+(define-public (process-payroll-with-leave (employee principal))
+  (begin
+    (asserts! (is-contract-owner) ERR_UNAUTHORIZED)
+    (match (map-get? employees { employee: employee })
+      employee-data
+      (begin
+        (asserts! (get active employee-data) ERR_EMPLOYEE_INACTIVE)
+        (asserts! (is-payment-due employee) ERR_PAYMENT_NOT_DUE)
+        (let
+          (
+            (base-salary (get salary employee-data))
+            (current-balance (get-company-balance))
+            (current-time stacks-block-height)
+            (unpaid-leave-days u0)
+            (daily-salary (/ base-salary u30))
+            (adjusted-salary (- base-salary (* daily-salary unpaid-leave-days)))
+          )
+          (asserts! (>= current-balance adjusted-salary) ERR_INSUFFICIENT_FUNDS)
+          (try! (as-contract (stx-transfer? adjusted-salary tx-sender employee)))
+          (map-set employees
+            { employee: employee }
+            (merge employee-data
+              {
+                last-payment: current-time,
+                total-paid: (+ (get total-paid employee-data) adjusted-salary)
+              }
+            )
+          )
+          (update-company-balance (- current-balance adjusted-salary))
+          (ok adjusted-salary)
+        )
+      )
+      ERR_EMPLOYEE_NOT_FOUND
+    )
+  )
+)
+
+(define-read-only (get-leave-balance (employee principal) (leave-type uint))
+  (map-get? leave-balances { employee: employee, leave-type: leave-type })
+)
+
+(define-read-only (get-leave-request (employee principal) (request-id uint))
+  (map-get? leave-requests { employee: employee, request-id: request-id })
+)
+
+(define-read-only (get-leave-request-status (employee principal) (request-id uint))
+  (match (map-get? leave-requests { employee: employee, request-id: request-id })
+    request-data
+    (some {
+      leave-type: (get leave-type request-data),
+      start-date: (get start-date request-data),
+      end-date: (get end-date request-data),
+      days-requested: (get days-requested request-data),
+      status: (get status request-data),
+      is-paid: (get is-paid request-data),
+      requested-at: (get requested-at request-data),
+      processed-at: (get processed-at request-data)
     })
     none
   )
