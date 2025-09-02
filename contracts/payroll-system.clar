@@ -15,6 +15,11 @@
 (define-constant ERR_INSUFFICIENT_LEAVE_BALANCE (err u113))
 (define-constant ERR_INVALID_LEAVE_TYPE (err u114))
 (define-constant ERR_INVALID_DATE_RANGE (err u115))
+(define-constant ERR_EXPENSE_NOT_FOUND (err u116))
+(define-constant ERR_EXPENSE_ALREADY_PROCESSED (err u117))
+(define-constant ERR_INVALID_EXPENSE_CATEGORY (err u118))
+(define-constant ERR_EXPENSE_LIMIT_EXCEEDED (err u119))
+(define-constant ERR_RECEIPT_HASH_EXISTS (err u120))
 
 (define-map employees
   { employee: principal }
@@ -65,6 +70,40 @@
     requested-at: uint,
     processed-at: uint,
     is-paid: bool
+  }
+)
+
+(define-map expense-categories
+  { category-id: uint }
+  {
+    name: (string-ascii 50),
+    monthly-limit: uint,
+    requires-receipt: bool,
+    active: bool
+  }
+)
+
+(define-map expense-claims
+  { employee: principal, claim-id: uint }
+  {
+    category-id: uint,
+    amount: uint,
+    description: (string-ascii 200),
+    receipt-hash: (buff 32),
+    expense-date: uint,
+    submitted-at: uint,
+    status: uint,
+    processed-at: uint,
+    approved-by: (optional principal),
+    reimbursed: bool
+  }
+)
+
+(define-map employee-expense-budgets
+  { employee: principal, category-id: uint, month: uint }
+  {
+    spent-amount: uint,
+    remaining-budget: uint
   }
 )
 
@@ -560,6 +599,201 @@
       is-paid: (get is-paid request-data),
       requested-at: (get requested-at request-data),
       processed-at: (get processed-at request-data)
+    })
+    none
+  )
+)
+
+(define-public (create-expense-category (category-id uint) (name (string-ascii 50)) (monthly-limit uint) (requires-receipt bool))
+  (begin
+    (asserts! (is-contract-owner) ERR_UNAUTHORIZED)
+    (asserts! (> monthly-limit u0) ERR_INVALID_AMOUNT)
+    (asserts! (is-none (map-get? expense-categories { category-id: category-id })) ERR_INVALID_EXPENSE_CATEGORY)
+    (map-set expense-categories
+      { category-id: category-id }
+      {
+        name: name,
+        monthly-limit: monthly-limit,
+        requires-receipt: requires-receipt,
+        active: true
+      }
+    )
+    (ok true)
+  )
+)
+
+(define-public (submit-expense-claim (claim-id uint) (category-id uint) (amount uint) (description (string-ascii 200)) (receipt-hash (buff 32)) (expense-date uint))
+  (begin
+    (asserts! (> amount u0) ERR_INVALID_AMOUNT)
+    (asserts! (is-some (map-get? employees { employee: tx-sender })) ERR_EMPLOYEE_NOT_FOUND)
+    (asserts! (is-none (map-get? expense-claims { employee: tx-sender, claim-id: claim-id })) ERR_EXPENSE_NOT_FOUND)
+    (match (map-get? expense-categories { category-id: category-id })
+      category-data
+      (begin
+        (asserts! (get active category-data) ERR_INVALID_EXPENSE_CATEGORY)
+        (let
+          (
+            (current-month (/ stacks-block-height u144))
+            (monthly-limit (get monthly-limit category-data))
+            (current-budget (default-to { spent-amount: u0, remaining-budget: monthly-limit }
+              (map-get? employee-expense-budgets { employee: tx-sender, category-id: category-id, month: current-month })))
+            (remaining-budget (get remaining-budget current-budget))
+          )
+          (asserts! (>= remaining-budget amount) ERR_EXPENSE_LIMIT_EXCEEDED)
+          (map-set expense-claims
+            { employee: tx-sender, claim-id: claim-id }
+            {
+              category-id: category-id,
+              amount: amount,
+              description: description,
+              receipt-hash: receipt-hash,
+              expense-date: expense-date,
+              submitted-at: stacks-block-height,
+              status: u0,
+              processed-at: u0,
+              approved-by: none,
+              reimbursed: false
+            }
+          )
+          (map-set employee-expense-budgets
+            { employee: tx-sender, category-id: category-id, month: current-month }
+            {
+              spent-amount: (+ (get spent-amount current-budget) amount),
+              remaining-budget: (- remaining-budget amount)
+            }
+          )
+          (ok true)
+        )
+      )
+      ERR_INVALID_EXPENSE_CATEGORY
+    )
+  )
+)
+
+(define-public (approve-expense-claim (employee principal) (claim-id uint) (approved bool))
+  (begin
+    (asserts! (is-contract-owner) ERR_UNAUTHORIZED)
+    (match (map-get? expense-claims { employee: employee, claim-id: claim-id })
+      claim-data
+      (begin
+        (asserts! (is-eq (get status claim-data) u0) ERR_EXPENSE_ALREADY_PROCESSED)
+        (let
+          (
+            (new-status (if approved u1 u2))
+            (amount (get amount claim-data))
+            (category-id (get category-id claim-data))
+            (current-month (/ stacks-block-height u144))
+          )
+          (map-set expense-claims
+            { employee: employee, claim-id: claim-id }
+            (merge claim-data {
+              status: new-status,
+              processed-at: stacks-block-height,
+              approved-by: (some tx-sender)
+            })
+          )
+          (if (not approved)
+            (let
+              (
+                (current-budget (default-to { spent-amount: u0, remaining-budget: u0 }
+                  (map-get? employee-expense-budgets { employee: employee, category-id: category-id, month: current-month })))
+              )
+              (map-set employee-expense-budgets
+                { employee: employee, category-id: category-id, month: current-month }
+                {
+                  spent-amount: (- (get spent-amount current-budget) amount),
+                  remaining-budget: (+ (get remaining-budget current-budget) amount)
+                }
+              )
+            )
+            true
+          )
+          (ok approved)
+        )
+      )
+      ERR_EXPENSE_NOT_FOUND
+    )
+  )
+)
+
+(define-public (process-expense-reimbursement (employee principal) (claim-id uint))
+  (begin
+    (asserts! (is-contract-owner) ERR_UNAUTHORIZED)
+    (match (map-get? expense-claims { employee: employee, claim-id: claim-id })
+      claim-data
+      (begin
+        (asserts! (is-eq (get status claim-data) u1) ERR_EXPENSE_ALREADY_PROCESSED)
+        (asserts! (not (get reimbursed claim-data)) ERR_EXPENSE_ALREADY_PROCESSED)
+        (let
+          (
+            (amount (get amount claim-data))
+            (current-balance (get-company-balance))
+          )
+          (asserts! (>= current-balance amount) ERR_INSUFFICIENT_FUNDS)
+          (try! (as-contract (stx-transfer? amount tx-sender employee)))
+          (map-set expense-claims
+            { employee: employee, claim-id: claim-id }
+            (merge claim-data { reimbursed: true })
+          )
+          (update-company-balance (- current-balance amount))
+          (ok amount)
+        )
+      )
+      ERR_EXPENSE_NOT_FOUND
+    )
+  )
+)
+
+(define-public (claim-expense-reimbursement (claim-id uint))
+  (match (map-get? expense-claims { employee: tx-sender, claim-id: claim-id })
+    claim-data
+    (begin
+      (asserts! (is-eq (get status claim-data) u1) ERR_EXPENSE_ALREADY_PROCESSED)
+      (asserts! (not (get reimbursed claim-data)) ERR_EXPENSE_ALREADY_PROCESSED)
+      (let
+        (
+          (amount (get amount claim-data))
+          (current-balance (get-company-balance))
+        )
+        (asserts! (>= current-balance amount) ERR_INSUFFICIENT_FUNDS)
+        (try! (as-contract (stx-transfer? amount tx-sender tx-sender)))
+        (map-set expense-claims
+          { employee: tx-sender, claim-id: claim-id }
+          (merge claim-data { reimbursed: true })
+        )
+        (update-company-balance (- current-balance amount))
+        (ok amount)
+      )
+    )
+    ERR_EXPENSE_NOT_FOUND
+  )
+)
+
+(define-read-only (get-expense-category (category-id uint))
+  (map-get? expense-categories { category-id: category-id })
+)
+
+(define-read-only (get-expense-claim (employee principal) (claim-id uint))
+  (map-get? expense-claims { employee: employee, claim-id: claim-id })
+)
+
+(define-read-only (get-employee-expense-budget (employee principal) (category-id uint) (month uint))
+  (map-get? employee-expense-budgets { employee: employee, category-id: category-id, month: month })
+)
+
+(define-read-only (get-expense-claim-status (employee principal) (claim-id uint))
+  (match (map-get? expense-claims { employee: employee, claim-id: claim-id })
+    claim-data
+    (some {
+      category-id: (get category-id claim-data),
+      amount: (get amount claim-data),
+      description: (get description claim-data),
+      expense-date: (get expense-date claim-data),
+      status: (get status claim-data),
+      submitted-at: (get submitted-at claim-data),
+      processed-at: (get processed-at claim-data),
+      reimbursed: (get reimbursed claim-data),
+      approved-by: (get approved-by claim-data)
     })
     none
   )
