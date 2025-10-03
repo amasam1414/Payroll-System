@@ -20,6 +20,10 @@
 (define-constant ERR_INVALID_EXPENSE_CATEGORY (err u118))
 (define-constant ERR_EXPENSE_LIMIT_EXCEEDED (err u119))
 (define-constant ERR_RECEIPT_HASH_EXISTS (err u120))
+(define-constant ERR_OVERTIME_NOT_FOUND (err u121))
+(define-constant ERR_OVERTIME_ALREADY_PAID (err u122))
+(define-constant ERR_INVALID_OVERTIME_HOURS (err u123))
+(define-constant ERR_INVALID_MULTIPLIER (err u124))
 
 (define-map employees
   { employee: principal }
@@ -104,6 +108,30 @@
   {
     spent-amount: uint,
     remaining-budget: uint
+  }
+)
+
+(define-map overtime-records
+  { employee: principal, overtime-id: uint }
+  {
+    hours-worked: uint,
+    multiplier: uint,
+    work-date: uint,
+    description: (string-ascii 200),
+    submitted-at: uint,
+    approved: bool,
+    paid: bool,
+    amount-paid: uint
+  }
+)
+
+(define-map employee-overtime-config
+  { employee: principal }
+  {
+    hourly-rate: uint,
+    default-multiplier: uint,
+    total-overtime-hours: uint,
+    total-overtime-paid: uint
   }
 )
 
@@ -794,6 +822,186 @@
       processed-at: (get processed-at claim-data),
       reimbursed: (get reimbursed claim-data),
       approved-by: (get approved-by claim-data)
+    })
+    none
+  )
+)
+
+(define-public (set-overtime-config (employee principal) (hourly-rate uint) (default-multiplier uint))
+  (begin
+    (asserts! (is-contract-owner) ERR_UNAUTHORIZED)
+    (asserts! (> hourly-rate u0) ERR_INVALID_AMOUNT)
+    (asserts! (>= default-multiplier u100) ERR_INVALID_MULTIPLIER)
+    (asserts! (is-some (map-get? employees { employee: employee })) ERR_EMPLOYEE_NOT_FOUND)
+    (map-set employee-overtime-config
+      { employee: employee }
+      {
+        hourly-rate: hourly-rate,
+        default-multiplier: default-multiplier,
+        total-overtime-hours: u0,
+        total-overtime-paid: u0
+      }
+    )
+    (ok true)
+  )
+)
+
+(define-public (submit-overtime (overtime-id uint) (hours-worked uint) (multiplier uint) (work-date uint) (description (string-ascii 200)))
+  (begin
+    (asserts! (> hours-worked u0) ERR_INVALID_OVERTIME_HOURS)
+    (asserts! (>= multiplier u100) ERR_INVALID_MULTIPLIER)
+    (asserts! (is-some (map-get? employees { employee: tx-sender })) ERR_EMPLOYEE_NOT_FOUND)
+    (asserts! (is-none (map-get? overtime-records { employee: tx-sender, overtime-id: overtime-id })) ERR_OVERTIME_NOT_FOUND)
+    (asserts! (is-some (map-get? employee-overtime-config { employee: tx-sender })) ERR_OVERTIME_NOT_FOUND)
+    (map-set overtime-records
+      { employee: tx-sender, overtime-id: overtime-id }
+      {
+        hours-worked: hours-worked,
+        multiplier: multiplier,
+        work-date: work-date,
+        description: description,
+        submitted-at: stacks-block-height,
+        approved: false,
+        paid: false,
+        amount-paid: u0
+      }
+    )
+    (ok true)
+  )
+)
+
+(define-public (approve-overtime (employee principal) (overtime-id uint) (approved bool))
+  (begin
+    (asserts! (is-contract-owner) ERR_UNAUTHORIZED)
+    (match (map-get? overtime-records { employee: employee, overtime-id: overtime-id })
+      overtime-data
+      (begin
+        (asserts! (not (get approved overtime-data)) ERR_OVERTIME_ALREADY_PAID)
+        (map-set overtime-records
+          { employee: employee, overtime-id: overtime-id }
+          (merge overtime-data { approved: approved })
+        )
+        (ok approved)
+      )
+      ERR_OVERTIME_NOT_FOUND
+    )
+  )
+)
+
+(define-public (process-overtime-payment (employee principal) (overtime-id uint))
+  (begin
+    (asserts! (is-contract-owner) ERR_UNAUTHORIZED)
+    (match (map-get? overtime-records { employee: employee, overtime-id: overtime-id })
+      overtime-data
+      (begin
+        (asserts! (get approved overtime-data) ERR_UNAUTHORIZED)
+        (asserts! (not (get paid overtime-data)) ERR_OVERTIME_ALREADY_PAID)
+        (match (map-get? employee-overtime-config { employee: employee })
+          config-data
+          (let
+            (
+              (hours-worked (get hours-worked overtime-data))
+              (multiplier (get multiplier overtime-data))
+              (hourly-rate (get hourly-rate config-data))
+              (overtime-amount (/ (* (* hourly-rate hours-worked) multiplier) u100))
+              (current-balance (get-company-balance))
+            )
+            (asserts! (>= current-balance overtime-amount) ERR_INSUFFICIENT_FUNDS)
+            (try! (as-contract (stx-transfer? overtime-amount tx-sender employee)))
+            (map-set overtime-records
+              { employee: employee, overtime-id: overtime-id }
+              (merge overtime-data {
+                paid: true,
+                amount-paid: overtime-amount
+              })
+            )
+            (map-set employee-overtime-config
+              { employee: employee }
+              (merge config-data {
+                total-overtime-hours: (+ (get total-overtime-hours config-data) hours-worked),
+                total-overtime-paid: (+ (get total-overtime-paid config-data) overtime-amount)
+              })
+            )
+            (update-company-balance (- current-balance overtime-amount))
+            (ok overtime-amount)
+          )
+          ERR_OVERTIME_NOT_FOUND
+        )
+      )
+      ERR_OVERTIME_NOT_FOUND
+    )
+  )
+)
+
+(define-public (claim-overtime-payment (overtime-id uint))
+  (match (map-get? overtime-records { employee: tx-sender, overtime-id: overtime-id })
+    overtime-data
+    (begin
+      (asserts! (get approved overtime-data) ERR_UNAUTHORIZED)
+      (asserts! (not (get paid overtime-data)) ERR_OVERTIME_ALREADY_PAID)
+      (match (map-get? employee-overtime-config { employee: tx-sender })
+        config-data
+        (let
+          (
+            (hours-worked (get hours-worked overtime-data))
+            (multiplier (get multiplier overtime-data))
+            (hourly-rate (get hourly-rate config-data))
+            (overtime-amount (/ (* (* hourly-rate hours-worked) multiplier) u100))
+            (current-balance (get-company-balance))
+          )
+          (asserts! (>= current-balance overtime-amount) ERR_INSUFFICIENT_FUNDS)
+          (try! (as-contract (stx-transfer? overtime-amount tx-sender tx-sender)))
+          (map-set overtime-records
+            { employee: tx-sender, overtime-id: overtime-id }
+            (merge overtime-data {
+              paid: true,
+              amount-paid: overtime-amount
+            })
+          )
+          (map-set employee-overtime-config
+            { employee: tx-sender }
+            (merge config-data {
+              total-overtime-hours: (+ (get total-overtime-hours config-data) hours-worked),
+              total-overtime-paid: (+ (get total-overtime-paid config-data) overtime-amount)
+            })
+          )
+          (update-company-balance (- current-balance overtime-amount))
+          (ok overtime-amount)
+        )
+        ERR_OVERTIME_NOT_FOUND
+      )
+    )
+    ERR_OVERTIME_NOT_FOUND
+  )
+)
+
+(define-read-only (get-overtime-config (employee principal))
+  (map-get? employee-overtime-config { employee: employee })
+)
+
+(define-read-only (get-overtime-record (employee principal) (overtime-id uint))
+  (map-get? overtime-records { employee: employee, overtime-id: overtime-id })
+)
+
+(define-read-only (calculate-overtime-amount (employee principal) (hours uint) (multiplier uint))
+  (match (map-get? employee-overtime-config { employee: employee })
+    config-data
+    (some (/ (* (* (get hourly-rate config-data) hours) multiplier) u100))
+    none
+  )
+)
+
+(define-read-only (get-overtime-status (employee principal) (overtime-id uint))
+  (match (map-get? overtime-records { employee: employee, overtime-id: overtime-id })
+    overtime-data
+    (some {
+      hours-worked: (get hours-worked overtime-data),
+      multiplier: (get multiplier overtime-data),
+      work-date: (get work-date overtime-data),
+      submitted-at: (get submitted-at overtime-data),
+      approved: (get approved overtime-data),
+      paid: (get paid overtime-data),
+      amount-paid: (get amount-paid overtime-data)
     })
     none
   )
