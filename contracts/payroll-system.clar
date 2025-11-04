@@ -24,6 +24,7 @@
 (define-constant ERR_OVERTIME_ALREADY_PAID (err u122))
 (define-constant ERR_INVALID_OVERTIME_HOURS (err u123))
 (define-constant ERR_INVALID_MULTIPLIER (err u124))
+(define-constant ERR_PAUSED (err u125))
 
 (define-map employees
   { employee: principal }
@@ -136,6 +137,7 @@
 )
 
 (define-data-var total-employees uint u0)
+(define-data-var paused bool false)
 
 (map-set company-funds { id: u0 } { balance: u0 })
 
@@ -268,6 +270,7 @@
 (define-public (process-payroll (employee principal))
   (begin
     (asserts! (is-contract-owner) ERR_UNAUTHORIZED)
+    (asserts! (not (var-get paused)) ERR_PAUSED)
     (match (map-get? employees { employee: employee })
       employee-data
       (begin
@@ -300,39 +303,43 @@
 )
 
 (define-public (employee-claim-payment)
-  (match (map-get? employees { employee: tx-sender })
-    employee-data
-    (begin
-      (asserts! (get active employee-data) ERR_EMPLOYEE_INACTIVE)
-      (asserts! (is-payment-due tx-sender) ERR_PAYMENT_NOT_DUE)
-      (let
-        (
-          (salary (get salary employee-data))
-          (current-balance (get-company-balance))
-          (current-time stacks-block-height)
-        )
-        (asserts! (>= current-balance salary) ERR_INSUFFICIENT_FUNDS)
-        (try! (as-contract (stx-transfer? salary tx-sender tx-sender)))
-        (map-set employees
-          { employee: tx-sender }
-          (merge employee-data
-            {
-              last-payment: current-time,
-              total-paid: (+ (get total-paid employee-data) salary)
-            }
+  (begin
+    (asserts! (not (var-get paused)) ERR_PAUSED)
+    (match (map-get? employees { employee: tx-sender })
+      employee-data
+      (begin
+        (asserts! (get active employee-data) ERR_EMPLOYEE_INACTIVE)
+        (asserts! (is-payment-due tx-sender) ERR_PAYMENT_NOT_DUE)
+        (let
+          (
+            (salary (get salary employee-data))
+            (current-balance (get-company-balance))
+            (current-time stacks-block-height)
           )
+          (asserts! (>= current-balance salary) ERR_INSUFFICIENT_FUNDS)
+          (try! (as-contract (stx-transfer? salary tx-sender tx-sender)))
+          (map-set employees
+            { employee: tx-sender }
+            (merge employee-data
+              {
+                last-payment: current-time,
+                total-paid: (+ (get total-paid employee-data) salary)
+              }
+            )
+          )
+          (update-company-balance (- current-balance salary))
+          (ok salary)
         )
-        (update-company-balance (- current-balance salary))
-        (ok salary)
       )
+      ERR_EMPLOYEE_NOT_FOUND
     )
-    ERR_EMPLOYEE_NOT_FOUND
   )
 )
 
 (define-public (withdraw-funds (amount uint))
   (begin
     (asserts! (is-contract-owner) ERR_UNAUTHORIZED)
+    (asserts! (not (var-get paused)) ERR_PAUSED)
     (asserts! (> amount u0) ERR_INVALID_AMOUNT)
     (let
       (
@@ -436,27 +443,30 @@
 )
 
 (define-public (claim-milestone-bonus (milestone-id uint))
-  (match (map-get? milestones { employee: tx-sender, milestone-id: milestone-id })
-    milestone-data
-    (begin
-      (asserts! (get achieved milestone-data) ERR_MILESTONE_NOT_ACHIEVED)
-      (asserts! (not (get claimed milestone-data)) ERR_MILESTONE_ALREADY_CLAIMED)
-      (let
-        (
-          (bonus-amount (get bonus-amount milestone-data))
-          (current-balance (get-company-balance))
+  (begin
+    (asserts! (not (var-get paused)) ERR_PAUSED)
+    (match (map-get? milestones { employee: tx-sender, milestone-id: milestone-id })
+      milestone-data
+      (begin
+        (asserts! (get achieved milestone-data) ERR_MILESTONE_NOT_ACHIEVED)
+        (asserts! (not (get claimed milestone-data)) ERR_MILESTONE_ALREADY_CLAIMED)
+        (let
+          (
+            (bonus-amount (get bonus-amount milestone-data))
+            (current-balance (get-company-balance))
+          )
+          (asserts! (>= current-balance bonus-amount) ERR_INSUFFICIENT_FUNDS)
+          (try! (as-contract (stx-transfer? bonus-amount tx-sender tx-sender)))
+          (map-set milestones
+            { employee: tx-sender, milestone-id: milestone-id }
+            (merge milestone-data { claimed: true })
+          )
+          (update-company-balance (- current-balance bonus-amount))
+          (ok bonus-amount)
         )
-        (asserts! (>= current-balance bonus-amount) ERR_INSUFFICIENT_FUNDS)
-        (try! (as-contract (stx-transfer? bonus-amount tx-sender tx-sender)))
-        (map-set milestones
-          { employee: tx-sender, milestone-id: milestone-id }
-          (merge milestone-data { claimed: true })
-        )
-        (update-company-balance (- current-balance bonus-amount))
-        (ok bonus-amount)
       )
+      ERR_MILESTONE_NOT_FOUND
     )
-    ERR_MILESTONE_NOT_FOUND
   )
 )
 
@@ -573,6 +583,7 @@
 (define-public (process-payroll-with-leave (employee principal))
   (begin
     (asserts! (is-contract-owner) ERR_UNAUTHORIZED)
+    (asserts! (not (var-get paused)) ERR_PAUSED)
     (match (map-get? employees { employee: employee })
       employee-data
       (begin
@@ -747,6 +758,7 @@
 (define-public (process-expense-reimbursement (employee principal) (claim-id uint))
   (begin
     (asserts! (is-contract-owner) ERR_UNAUTHORIZED)
+    (asserts! (not (var-get paused)) ERR_PAUSED)
     (match (map-get? expense-claims { employee: employee, claim-id: claim-id })
       claim-data
       (begin
@@ -773,27 +785,30 @@
 )
 
 (define-public (claim-expense-reimbursement (claim-id uint))
-  (match (map-get? expense-claims { employee: tx-sender, claim-id: claim-id })
-    claim-data
-    (begin
-      (asserts! (is-eq (get status claim-data) u1) ERR_EXPENSE_ALREADY_PROCESSED)
-      (asserts! (not (get reimbursed claim-data)) ERR_EXPENSE_ALREADY_PROCESSED)
-      (let
-        (
-          (amount (get amount claim-data))
-          (current-balance (get-company-balance))
+  (begin
+    (asserts! (not (var-get paused)) ERR_PAUSED)
+    (match (map-get? expense-claims { employee: tx-sender, claim-id: claim-id })
+      claim-data
+      (begin
+        (asserts! (is-eq (get status claim-data) u1) ERR_EXPENSE_ALREADY_PROCESSED)
+        (asserts! (not (get reimbursed claim-data)) ERR_EXPENSE_ALREADY_PROCESSED)
+        (let
+          (
+            (amount (get amount claim-data))
+            (current-balance (get-company-balance))
+          )
+          (asserts! (>= current-balance amount) ERR_INSUFFICIENT_FUNDS)
+          (try! (as-contract (stx-transfer? amount tx-sender tx-sender)))
+          (map-set expense-claims
+            { employee: tx-sender, claim-id: claim-id }
+            (merge claim-data { reimbursed: true })
+          )
+          (update-company-balance (- current-balance amount))
+          (ok amount)
         )
-        (asserts! (>= current-balance amount) ERR_INSUFFICIENT_FUNDS)
-        (try! (as-contract (stx-transfer? amount tx-sender tx-sender)))
-        (map-set expense-claims
-          { employee: tx-sender, claim-id: claim-id }
-          (merge claim-data { reimbursed: true })
-        )
-        (update-company-balance (- current-balance amount))
-        (ok amount)
       )
+      ERR_EXPENSE_NOT_FOUND
     )
-    ERR_EXPENSE_NOT_FOUND
   )
 )
 
@@ -891,6 +906,7 @@
 (define-public (process-overtime-payment (employee principal) (overtime-id uint))
   (begin
     (asserts! (is-contract-owner) ERR_UNAUTHORIZED)
+    (asserts! (not (var-get paused)) ERR_PAUSED)
     (match (map-get? overtime-records { employee: employee, overtime-id: overtime-id })
       overtime-data
       (begin
@@ -934,44 +950,47 @@
 )
 
 (define-public (claim-overtime-payment (overtime-id uint))
-  (match (map-get? overtime-records { employee: tx-sender, overtime-id: overtime-id })
-    overtime-data
-    (begin
-      (asserts! (get approved overtime-data) ERR_UNAUTHORIZED)
-      (asserts! (not (get paid overtime-data)) ERR_OVERTIME_ALREADY_PAID)
-      (match (map-get? employee-overtime-config { employee: tx-sender })
-        config-data
-        (let
-          (
-            (hours-worked (get hours-worked overtime-data))
-            (multiplier (get multiplier overtime-data))
-            (hourly-rate (get hourly-rate config-data))
-            (overtime-amount (/ (* (* hourly-rate hours-worked) multiplier) u100))
-            (current-balance (get-company-balance))
+  (begin
+    (asserts! (not (var-get paused)) ERR_PAUSED)
+    (match (map-get? overtime-records { employee: tx-sender, overtime-id: overtime-id })
+      overtime-data
+      (begin
+        (asserts! (get approved overtime-data) ERR_UNAUTHORIZED)
+        (asserts! (not (get paid overtime-data)) ERR_OVERTIME_ALREADY_PAID)
+        (match (map-get? employee-overtime-config { employee: tx-sender })
+          config-data
+          (let
+            (
+              (hours-worked (get hours-worked overtime-data))
+              (multiplier (get multiplier overtime-data))
+              (hourly-rate (get hourly-rate config-data))
+              (overtime-amount (/ (* (* hourly-rate hours-worked) multiplier) u100))
+              (current-balance (get-company-balance))
+            )
+            (asserts! (>= current-balance overtime-amount) ERR_INSUFFICIENT_FUNDS)
+            (try! (as-contract (stx-transfer? overtime-amount tx-sender tx-sender)))
+            (map-set overtime-records
+              { employee: tx-sender, overtime-id: overtime-id }
+              (merge overtime-data {
+                paid: true,
+                amount-paid: overtime-amount
+              })
+            )
+            (map-set employee-overtime-config
+              { employee: tx-sender }
+              (merge config-data {
+                total-overtime-hours: (+ (get total-overtime-hours config-data) hours-worked),
+                total-overtime-paid: (+ (get total-overtime-paid config-data) overtime-amount)
+              })
+            )
+            (update-company-balance (- current-balance overtime-amount))
+            (ok overtime-amount)
           )
-          (asserts! (>= current-balance overtime-amount) ERR_INSUFFICIENT_FUNDS)
-          (try! (as-contract (stx-transfer? overtime-amount tx-sender tx-sender)))
-          (map-set overtime-records
-            { employee: tx-sender, overtime-id: overtime-id }
-            (merge overtime-data {
-              paid: true,
-              amount-paid: overtime-amount
-            })
-          )
-          (map-set employee-overtime-config
-            { employee: tx-sender }
-            (merge config-data {
-              total-overtime-hours: (+ (get total-overtime-hours config-data) hours-worked),
-              total-overtime-paid: (+ (get total-overtime-paid config-data) overtime-amount)
-            })
-          )
-          (update-company-balance (- current-balance overtime-amount))
-          (ok overtime-amount)
+          ERR_OVERTIME_NOT_FOUND
         )
-        ERR_OVERTIME_NOT_FOUND
       )
+      ERR_OVERTIME_NOT_FOUND
     )
-    ERR_OVERTIME_NOT_FOUND
   )
 )
 
@@ -1005,4 +1024,16 @@
     })
     none
   )
+)
+
+(define-public (set-paused (status bool))
+  (begin
+    (asserts! (is-contract-owner) ERR_UNAUTHORIZED)
+    (var-set paused status)
+    (ok status)
+  )
+)
+
+(define-read-only (get-paused)
+  (var-get paused)
 )
